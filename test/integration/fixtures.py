@@ -299,6 +299,12 @@ class KafkaFixture(Fixture):
 
         self.tmp_dir = tmp_dir
         self.external = external
+        self.kproxy_enabled = (
+            self.sasl_enabled and
+            os.environ.get("KAFKA_PYTHON_KPROXY_SASL_FIXTURE") == "1"
+        )
+        self.kproxy_port = get_open_port() if self.kproxy_enabled else None
+        self.kproxy_process = None
 
         if self.external:
             self.child = ExternalService(self.host, self.port)
@@ -310,6 +316,12 @@ class KafkaFixture(Fixture):
 
         self.sasl_config = ''
         self.jaas_config = ''
+
+    def _client_host(self):
+        return '127.0.0.1' if self.kproxy_enabled else self.host
+
+    def _client_port(self):
+        return self.kproxy_port if self.kproxy_enabled else self.port
 
     def _gen_cluster_id(self):
         return base64.b64encode(uuid.uuid4().bytes).decode('utf-8').rstrip('=')
@@ -371,7 +383,130 @@ class KafkaFixture(Fixture):
         return self.sasl_mechanism is not None
 
     def bootstrap_server(self):
-        return '%s:%d' % (self.host, self.port)
+        return '%s:%d' % (self._client_host(), self._client_port())
+
+    def _start_kproxy_sidecar(self):
+        if not self.kproxy_enabled or self.kproxy_process is not None:
+            return
+
+        kproxy_bin = os.environ.get("KAFKA_PYTHON_KPROXY_BIN")
+        artifact_root = os.environ.get("KAFKA_PYTHON_KPROXY_ARTIFACT_DIR")
+        if not kproxy_bin:
+            raise RuntimeError("KAFKA_PYTHON_KPROXY_BIN is required for kproxy SASL fixture mode")
+        if not artifact_root:
+            raise RuntimeError("KAFKA_PYTHON_KPROXY_ARTIFACT_DIR is required for kproxy SASL fixture mode")
+
+        artifact_dir = os.path.join(
+            artifact_root,
+            "broker-{broker_id}-{mechanism}-{port}".format(
+                broker_id=self.broker_id,
+                mechanism=self.sasl_mechanism.lower().replace("-", "_"),
+                port=self.port,
+            )
+        )
+        os.makedirs(artifact_dir)
+        password_file = os.path.join(artifact_dir, "upstream-password")
+        with open(password_file, "w") as handle:
+            handle.write(self.broker_password)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(password_file, 0o600)
+
+        config_path = os.path.join(artifact_dir, "kproxy.yaml")
+        config = """proxy:
+  listeners:
+    - bind: "127.0.0.1:{proxy_port}"
+      advertised_host: "127.0.0.1"
+      advertised_port: {proxy_port}
+      role: bootstrap
+      auth:
+        mode: required
+control_plane:
+  probe:
+    refresh_interval_ms: 500
+    deadline_ms: 500
+    suspect_backoff_initial_ms: 100
+    suspect_backoff_max_ms: 500
+    suspect_backoff_jitter_ms: 0
+    healthy_recycle_interval_ms: 60000
+    authenticated_unbound_timeout_ms: 30000
+upstream:
+  brokers:
+    - id: {broker_id}
+      address: "{broker_host}:{broker_port}"
+tenants:
+  - name: tenant-a
+    auth:
+      credentials:
+        - username: "{username}"
+          password_file: "{password_file}"
+          upstream:
+            sasl:
+              mechanism: "{sasl_mechanism}"
+              username: "{username}"
+              password_file: "{password_file}"
+    topic_deletion:
+      enabled: true
+    limits:
+      max_connections: 4096
+      max_inflight: 4096
+""".format(
+            proxy_port=self.kproxy_port,
+            broker_id=self.broker_id,
+            broker_host=self.host,
+            broker_port=self.port,
+            username=self.broker_user,
+            password_file=password_file,
+            sasl_mechanism=self.sasl_mechanism,
+        )
+        with open(config_path, "w") as handle:
+            handle.write(config)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        env = os.environ.copy()
+        env["RUST_LOG"] = env.get("KAFKA_PYTHON_KPROXY_RUST_LOG", "warn")
+        log_path = os.path.join(artifact_dir, "kproxy.log")
+        log_handle = open(log_path, "wb")
+        try:
+            self.kproxy_process = subprocess.Popen(
+                [kproxy_bin, "--config", config_path],
+                env=env,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            log_handle.close()
+        self._wait_for_kproxy_sidecar(log_path)
+
+    def _wait_for_kproxy_sidecar(self, log_path):
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self.kproxy_process.poll() is not None:
+                raise RuntimeError("kproxy sidecar exited early; see {}".format(log_path))
+            sock = socket.socket()
+            try:
+                sock.settimeout(0.25)
+                sock.connect(("127.0.0.1", self.kproxy_port))
+                return
+            except socket.error:
+                time.sleep(0.25)
+            finally:
+                sock.close()
+        raise RuntimeError("Timed out waiting for kproxy sidecar; see {}".format(log_path))
+
+    def _stop_kproxy_sidecar(self):
+        if self.kproxy_process is None:
+            return
+        process = self.kproxy_process
+        self.kproxy_process = None
+        process.terminate()
+        deadline = time.time() + 10
+        while process.poll() is None and time.time() < deadline:
+            time.sleep(0.1)
+        if process.poll() is None:
+            process.kill()
+        process.wait()
 
     def kafka_run_class_env(self):
         env = super(KafkaFixture, self).kafka_run_class_env()
@@ -450,6 +585,7 @@ class KafkaFixture(Fixture):
         else:
             raise RuntimeError('Failed to start KafkaInstance before max_timeout')
 
+        self._start_kproxy_sidecar()
         (self._client,) = self.get_clients(1, client_id='_internal_client')
 
         self.out("Done!")
@@ -516,10 +652,12 @@ class KafkaFixture(Fixture):
         if self.external:
             return
         if not self.running:
+            self._stop_kproxy_sidecar()
             self.out("Instance already stopped")
             return
 
         self.out("Stopping...")
+        self._stop_kproxy_sidecar()
         self.child.stop()
         self.child = None
         self.running = False
@@ -645,6 +783,13 @@ class KafkaFixture(Fixture):
                 raise RuntimeError("Failed to create topic %s" % (topic_name,))
 
     def _cli_connect_args(self):
+        if self.kproxy_enabled:
+            args = ['--bootstrap-server', self.bootstrap_server()]
+            command_conf = self.tmp_dir.join("sasl_command.conf")
+            self.render_template(self.test_resource("sasl_command.conf"), command_conf, vars(self))
+            args.append('--command-config')
+            args.append(command_conf.strpath)
+            return args
         if env_kafka_version() < (3, 0, 0):
             return ['--zookeeper', '%s:%s/%s' % (self.zookeeper.host, self.zookeeper.port, self.zk_chroot)]
         else:
