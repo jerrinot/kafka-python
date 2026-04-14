@@ -304,6 +304,17 @@ class KafkaFixture(Fixture):
             os.environ.get("KAFKA_PYTHON_KPROXY_SASL_FIXTURE") == "1"
         )
         self.kproxy_port = get_open_port() if self.kproxy_enabled else None
+        while (
+            self.kproxy_enabled and
+            self.kproxy_port in (self.port, self.controller_port)
+        ):
+            self.kproxy_port = get_open_port()
+        self.kproxy_broker_port = get_open_port() if self.kproxy_enabled else None
+        while (
+            self.kproxy_enabled and
+            self.kproxy_broker_port in (self.kproxy_port, self.port, self.controller_port)
+        ):
+            self.kproxy_broker_port = get_open_port()
         self.kproxy_process = None
 
         if self.external:
@@ -414,14 +425,23 @@ class KafkaFixture(Fixture):
 
         config_path = os.path.join(artifact_dir, "kproxy.yaml")
         config = """proxy:
-  listeners:
-    - bind: "127.0.0.1:{proxy_port}"
-      advertised_host: "127.0.0.1"
-      advertised_port: {proxy_port}
-      role: bootstrap
+  listener_sets:
+    - name: plaintext
       auth:
         mode: required
+      port_range:
+        bind_host: "127.0.0.1"
+        advertised_host: "127.0.0.1"
+        bootstrap_port: {proxy_port}
+        broker_port_range:
+          start: {proxy_broker_port}
+          end: {proxy_broker_port}
+        broker_id_base: {broker_id}
 control_plane:
+  discovery:
+    refresh_interval_ms: 500
+    deadline_ms: 500
+    stale_grace_period_ms: 300000
   probe:
     refresh_interval_ms: 500
     deadline_ms: 500
@@ -431,9 +451,13 @@ control_plane:
     healthy_recycle_interval_ms: 60000
     authenticated_unbound_timeout_ms: 30000
 upstream:
-  brokers:
-    - id: {broker_id}
-      address: "{broker_host}:{broker_port}"
+  bootstrap:
+    - "{broker_host}:{broker_port}"
+  discovery:
+    sasl:
+      mechanism: "{sasl_mechanism}"
+      username: "{username}"
+      password_file: "{password_file}"
 tenants:
   - name: tenant-a
     auth:
@@ -452,6 +476,7 @@ tenants:
       max_inflight: 4096
 """.format(
             proxy_port=self.kproxy_port,
+            proxy_broker_port=self.kproxy_broker_port,
             broker_id=self.broker_id,
             broker_host=self.host,
             broker_port=self.port,
@@ -481,18 +506,23 @@ tenants:
 
     def _wait_for_kproxy_sidecar(self, log_path):
         deadline = time.time() + 30
+        pending_ports = set([self.kproxy_port, self.kproxy_broker_port])
         while time.time() < deadline:
             if self.kproxy_process.poll() is not None:
                 raise RuntimeError("kproxy sidecar exited early; see {}".format(log_path))
-            sock = socket.socket()
-            try:
-                sock.settimeout(0.25)
-                sock.connect(("127.0.0.1", self.kproxy_port))
+            for port in list(pending_ports):
+                sock = socket.socket()
+                try:
+                    sock.settimeout(0.25)
+                    sock.connect(("127.0.0.1", port))
+                    pending_ports.remove(port)
+                except socket.error:
+                    pass
+                finally:
+                    sock.close()
+            if not pending_ports:
                 return
-            except socket.error:
-                time.sleep(0.25)
-            finally:
-                sock.close()
+            time.sleep(0.25)
         raise RuntimeError("Timed out waiting for kproxy sidecar; see {}".format(log_path))
 
     def _stop_kproxy_sidecar(self):
