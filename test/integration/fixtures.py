@@ -299,23 +299,23 @@ class KafkaFixture(Fixture):
 
         self.tmp_dir = tmp_dir
         self.external = external
-        self.kproxy_enabled = (
+        self.klamm_enabled = (
             self.sasl_enabled and
-            os.environ.get("KAFKA_PYTHON_KPROXY_SASL_FIXTURE") == "1"
+            os.environ.get("KAFKA_PYTHON_KLAMM_SASL_FIXTURE") == "1"
         )
-        self.kproxy_port = get_open_port() if self.kproxy_enabled else None
+        self.klamm_port = get_open_port() if self.klamm_enabled else None
         while (
-            self.kproxy_enabled and
-            self.kproxy_port in (self.port, self.controller_port)
+            self.klamm_enabled and
+            self.klamm_port in (self.port, self.controller_port)
         ):
-            self.kproxy_port = get_open_port()
-        self.kproxy_broker_port = get_open_port() if self.kproxy_enabled else None
+            self.klamm_port = get_open_port()
+        self.klamm_broker_port = get_open_port() if self.klamm_enabled else None
         while (
-            self.kproxy_enabled and
-            self.kproxy_broker_port in (self.kproxy_port, self.port, self.controller_port)
+            self.klamm_enabled and
+            self.klamm_broker_port in (self.klamm_port, self.port, self.controller_port)
         ):
-            self.kproxy_broker_port = get_open_port()
-        self.kproxy_process = None
+            self.klamm_broker_port = get_open_port()
+        self.klamm_process = None
 
         if self.external:
             self.child = ExternalService(self.host, self.port)
@@ -329,10 +329,10 @@ class KafkaFixture(Fixture):
         self.jaas_config = ''
 
     def _client_host(self):
-        return '127.0.0.1' if self.kproxy_enabled else self.host
+        return '127.0.0.1' if self.klamm_enabled else self.host
 
     def _client_port(self):
-        return self.kproxy_port if self.kproxy_enabled else self.port
+        return self.klamm_port if self.klamm_enabled else self.port
 
     def _gen_cluster_id(self):
         return base64.b64encode(uuid.uuid4().bytes).decode('utf-8').rstrip('=')
@@ -396,16 +396,16 @@ class KafkaFixture(Fixture):
     def bootstrap_server(self):
         return '%s:%d' % (self._client_host(), self._client_port())
 
-    def _start_kproxy_sidecar(self):
-        if not self.kproxy_enabled or self.kproxy_process is not None:
+    def _start_klamm_sidecar(self):
+        if not self.klamm_enabled or self.klamm_process is not None:
             return
 
-        kproxy_bin = os.environ.get("KAFKA_PYTHON_KPROXY_BIN")
-        artifact_root = os.environ.get("KAFKA_PYTHON_KPROXY_ARTIFACT_DIR")
-        if not kproxy_bin:
-            raise RuntimeError("KAFKA_PYTHON_KPROXY_BIN is required for kproxy SASL fixture mode")
+        klamm_bin = os.environ.get("KAFKA_PYTHON_KLAMM_BIN")
+        artifact_root = os.environ.get("KAFKA_PYTHON_KLAMM_ARTIFACT_DIR")
+        if not klamm_bin:
+            raise RuntimeError("KAFKA_PYTHON_KLAMM_BIN is required for klamm SASL fixture mode")
         if not artifact_root:
-            raise RuntimeError("KAFKA_PYTHON_KPROXY_ARTIFACT_DIR is required for kproxy SASL fixture mode")
+            raise RuntimeError("KAFKA_PYTHON_KLAMM_ARTIFACT_DIR is required for klamm SASL fixture mode")
 
         artifact_dir = os.path.join(
             artifact_root,
@@ -423,7 +423,7 @@ class KafkaFixture(Fixture):
             os.fsync(handle.fileno())
         os.chmod(password_file, 0o600)
 
-        config_path = os.path.join(artifact_dir, "kproxy.yaml")
+        config_path = os.path.join(artifact_dir, "klamm.yaml")
         config = """proxy:
   listener_sets:
     - name: plaintext
@@ -475,8 +475,8 @@ tenants:
       max_connections: 4096
       max_inflight: 4096
 """.format(
-            proxy_port=self.kproxy_port,
-            proxy_broker_port=self.kproxy_broker_port,
+            proxy_port=self.klamm_port,
+            proxy_broker_port=self.klamm_broker_port,
             broker_id=self.broker_id,
             broker_host=self.host,
             broker_port=self.port,
@@ -490,26 +490,26 @@ tenants:
             os.fsync(handle.fileno())
 
         env = os.environ.copy()
-        env["RUST_LOG"] = env.get("KAFKA_PYTHON_KPROXY_RUST_LOG", "warn")
-        log_path = os.path.join(artifact_dir, "kproxy.log")
+        env["RUST_LOG"] = env.get("KAFKA_PYTHON_KLAMM_RUST_LOG", "warn")
+        log_path = os.path.join(artifact_dir, "klamm.log")
         log_handle = open(log_path, "wb")
         try:
-            self.kproxy_process = subprocess.Popen(
-                [kproxy_bin, "--config", config_path],
+            self.klamm_process = subprocess.Popen(
+                [klamm_bin, "--config", config_path],
                 env=env,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
             )
         finally:
             log_handle.close()
-        self._wait_for_kproxy_sidecar(log_path)
+        self._wait_for_klamm_sidecar(log_path)
 
-    def _wait_for_kproxy_sidecar(self, log_path):
+    def _wait_for_klamm_sidecar(self, log_path):
         deadline = time.time() + 30
-        pending_ports = set([self.kproxy_port, self.kproxy_broker_port])
+        pending_ports = set([self.klamm_port, self.klamm_broker_port])
         while time.time() < deadline:
-            if self.kproxy_process.poll() is not None:
-                raise RuntimeError("kproxy sidecar exited early; see {}".format(log_path))
+            if self.klamm_process.poll() is not None:
+                raise RuntimeError("klamm sidecar exited early; see {}".format(log_path))
             for port in list(pending_ports):
                 sock = socket.socket()
                 try:
@@ -523,13 +523,13 @@ tenants:
             if not pending_ports:
                 return
             time.sleep(0.25)
-        raise RuntimeError("Timed out waiting for kproxy sidecar; see {}".format(log_path))
+        raise RuntimeError("Timed out waiting for klamm sidecar; see {}".format(log_path))
 
-    def _stop_kproxy_sidecar(self):
-        if self.kproxy_process is None:
+    def _stop_klamm_sidecar(self):
+        if self.klamm_process is None:
             return
-        process = self.kproxy_process
-        self.kproxy_process = None
+        process = self.klamm_process
+        self.klamm_process = None
         process.terminate()
         deadline = time.time() + 10
         while process.poll() is None and time.time() < deadline:
@@ -615,7 +615,7 @@ tenants:
         else:
             raise RuntimeError('Failed to start KafkaInstance before max_timeout')
 
-        self._start_kproxy_sidecar()
+        self._start_klamm_sidecar()
         (self._client,) = self.get_clients(1, client_id='_internal_client')
 
         self.out("Done!")
@@ -682,12 +682,12 @@ tenants:
         if self.external:
             return
         if not self.running:
-            self._stop_kproxy_sidecar()
+            self._stop_klamm_sidecar()
             self.out("Instance already stopped")
             return
 
         self.out("Stopping...")
-        self._stop_kproxy_sidecar()
+        self._stop_klamm_sidecar()
         self.child.stop()
         self.child = None
         self.running = False
@@ -813,7 +813,7 @@ tenants:
                 raise RuntimeError("Failed to create topic %s" % (topic_name,))
 
     def _cli_connect_args(self):
-        if self.kproxy_enabled:
+        if self.klamm_enabled:
             args = ['--bootstrap-server', self.bootstrap_server()]
             command_conf = self.tmp_dir.join("sasl_command.conf")
             self.render_template(self.test_resource("sasl_command.conf"), command_conf, vars(self))
